@@ -26,6 +26,13 @@
 - name: Set node for maintenance state
   command: rabbitmq-upgrade drain --quiet
   changed_when: False
+  # NOTE(jonathan.heathcote@bbc.co.uk) The rabbitmq-upgrade drain command
+  # appears to occasionally return status 69 despite success:
+  # https://github.com/rabbitmq/rabbitmq-server/issues/3369
+  # Since missing this step in the worst case should just result in a less
+  # graceful failover, tolerating the failure is appropriate whilst this issue
+  # remains.
+  ignore_errors: true
 
 - name: Pause to allow node to sync
   pause:
