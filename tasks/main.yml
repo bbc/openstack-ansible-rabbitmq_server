@@ -87,6 +87,19 @@
   tags:
     - rabbitmq_server-config
 
+- name: Including rabbitmq_balance_queues tasks
+  ansible.builtin.include_tasks: rabbitmq_balance_queues.yml
+  when:
+    - _rabbitmq_is_last_play_host | bool
+  args:
+    apply:
+      tags:
+        - rabbitmq_server-config
+        - rabbitmq-rebalance
+  tags:
+    - rabbitmq_server-config
+    - rabbitmq-rebalance
+
 - name: Ensure all flags are set after upgrade is done
   when:
     - _rabbitmq_is_last_play_host

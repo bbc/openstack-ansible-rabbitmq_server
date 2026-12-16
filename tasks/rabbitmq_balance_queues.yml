@@ -1,0 +1,137 @@
+---
+# Copyright 2026, BBC R&D
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+- name: Including rabbitmq_cluster_state tasks
+  ansible.builtin.include_tasks: rabbitmq_cluster_state.yml
+  args:
+    apply:
+      tags:
+        - rabbitmq_server-config
+        - rabbitmq-rebalance
+  tags:
+    - rabbitmq_server-config
+    - rabbitmq-rebalance
+
+- name: Get RabbitMQ vhosts
+  ansible.builtin.command:
+    argv:
+      - rabbitmqctl
+      - list_vhosts
+      - name
+      - --formatter=json
+  register: rabbitmq_vhosts
+  changed_when: false
+
+- name: Get queues for each vhost
+  ansible.builtin.command:
+    argv:
+      - rabbitmqctl
+      - list_queues
+      - --vhost
+      - "{{ item.name }}"
+      - name
+      - type
+      - members
+      - --formatter=json
+  loop: "{{ rabbitmq_vhosts.stdout | from_json }}"
+  loop_control:
+    label: "{{ item.name }}"
+  register: rabbitmq_queues
+  changed_when: false
+
+- name: Build queue inventory
+  ansible.builtin.set_fact:
+    rabbitmq_queue_inventory: >-
+      {%- set _queues = [] -%}
+      {%- for result in rabbitmq_queues.results -%}
+        {%- for queue in result.stdout | from_json -%}
+          {%- set _ = _queues.append(
+            queue | combine({'vhost': result.item.name})
+          ) -%}
+        {%- endfor -%}
+      {%- endfor -%}
+      {{ _queues }}
+
+- name: Find missing queue replicas
+  ansible.builtin.set_fact:
+    rabbitmq_missing_replicas: >-
+      {%- set _missing = [] -%}
+      {%- for queue in rabbitmq_queue_inventory
+          if queue.type in ['quorum', 'stream'] -%}
+        {%- for node in _cluster_state.get('running_nodes')
+            if node not in queue.members -%}
+          {%- set _ = _missing.append({
+              'vhost': queue.vhost,
+              'queue': queue.name,
+              'type': queue.type,
+              'node': node
+          }) -%}
+        {%- endfor -%}
+      {%- endfor -%}
+      {{ _missing }}
+
+- name: Identify nodes missing from quorum queues
+  ansible.builtin.set_fact:
+    rabbitmq_missing_quorum_nodes: >-
+      {{
+        rabbitmq_missing_replicas
+        | selectattr('type', 'equalto', 'quorum')
+        | map(attribute='node')
+        | unique
+        | list
+      }}
+
+- name: Show missing replica summary
+  ansible.builtin.debug:
+    msg:
+      - "Missing replicas: {{ rabbitmq_missing_replicas | length }}"
+      - "Quorum nodes requiring grow: {{ rabbitmq_missing_quorum_nodes }}"
+      - >-
+        Stream replicas requiring addition:
+        {{
+          rabbitmq_missing_replicas
+          | selectattr('type', 'equalto', 'stream')
+          | list
+          | length
+        }}
+
+- name: Grow quorum queues onto missing nodes
+  ansible.builtin.command:
+    argv:
+      - rabbitmq-queues
+      - grow
+      - "{{ item }}"
+      - all
+  loop: "{{ rabbitmq_missing_quorum_nodes }}"
+  loop_control:
+    label: "{{ item }}"
+
+- name: Add missing stream replicas
+  ansible.builtin.command:
+    argv:
+      - rabbitmq-streams
+      - add_replica
+      - --vhost
+      - "{{ item.vhost }}"
+      - "{{ item.queue }}"
+      - "{{ item.node }}"
+  loop: >-
+    {{
+      rabbitmq_missing_replicas
+      | selectattr('type', 'equalto', 'stream')
+      | list
+    }}
+  loop_control:
+    label: "{{ item.vhost }}/{{ item.queue }} -> {{ item.node }}"
